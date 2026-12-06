@@ -1,0 +1,200 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ===== 数据模型（按开发说明第 5 节，随功能增量建表）=====
+// F1：Tenant / User / LawyerProfile / AuditLog。
+// F2：ContentProject（内容任务）。
+// T5：UsageRecord（模型用量计量）。
+// F3：ContentVersion（结构化生成结果版本）。
+// F5：Review（两层风险检查结果，随版本保存）。
+// F4：Asset（模板封面渲染产物）。
+// F6：ContentProject 增确认字段（confirmedVersionId/By/At/Note）+ Review.decidedAt（人工确认时间）。
+// F7：导出动作（status=exported，无新表，产物复用 Asset/ContentVersion 打包）。
+// F8：Publication（发布回填：平台/链接/时间 + 咨询来源登记，手动；自动发布属后续）。
+// 租户隔离：所有业务查询必须先按 tenantId 过滤（见 src/lib/tenant）。
+
+model Tenant {
+  id        String           @id @default(cuid())
+  name      String
+  plan      String           @default("trial") // trial/basic/pro/team
+  quota     Json             @default("{}") // 各功能月配额
+  users     User[]
+  contents  ContentProject[]
+  createdAt DateTime         @default(now())
+}
+
+model User {
+  id           String         @id @default(cuid())
+  tenantId     String
+  tenant       Tenant         @relation(fields: [tenantId], references: [id])
+  email        String?        @unique
+  phone        String?        @unique
+  name         String
+  // 密码哈希（bcryptjs）。开发说明未列出，但邮箱/手机号+密码登录必需。
+  passwordHash String
+  role         String         @default("lawyer") // lawyer/admin/owner
+  profile      LawyerProfile?
+  createdAt    DateTime       @default(now())
+
+  @@index([tenantId])
+}
+
+model LawyerProfile {
+  id            String   @id @default(cuid())
+  userId        String   @unique
+  user          User     @relation(fields: [userId], references: [id])
+  firmName      String?
+  practiceAreas Json     @default("[]") // 业务领域数组
+  bio           String?
+  avatarUrl     String?
+  style         Json     @default("{}") // 表达风格/常用结构/禁用词
+  updatedAt     DateTime @updatedAt
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  tenantId  String
+  userId    String?
+  action    String
+  target    String?
+  detail    Json?
+  createdAt DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+}
+
+// ===== F2 内容创建 =====
+// 内容任务：律师输入选题/素材，选平台与目标，保存为草稿并生成唯一渠道码。
+// F3 生成结果（versions）、F4 封面（assets）、F5 风险（reviews）已建关系。
+// F6 状态机：draft→generated→reviewing→confirmed→exported/published；
+//   confirmed 只能由律师显式确认动作进入（强制人工确认），确认记录见下方 confirmed* 字段。
+//   exported 由 F7 导出触发；published 由 F8 发布回填触发（均为律师显式人工动作）。
+model ContentProject {
+  id          String   @id @default(cuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id])
+  createdBy   String // 创建者 userId（会话注入，客户端不可指定）
+  topic       String // 选题
+  inputText   String?  @db.Text // 文章/脱敏客户常见问题等输入素材
+  platform    String // xiaohongshu / wechat / shipinhao
+  goal        String // 科普 / 获客 / 观点
+  status      String   @default("draft") // draft/generated/reviewing/confirmed/exported/published
+  channelCode String   @unique // 渠道码（F2 生成并保存，F8 展示并用作来源参数）
+  // F6 人工确认记录（权威来源）：确认了哪个版本、谁、何时、备注。
+  // 编辑/重新生成产生新版本时清空这些字段并把状态退回 generated（确认随版本失效）。
+  confirmedVersionId String? // 已确认的内容版本 id（null=未确认）
+  confirmedBy        String? // 确认律师 userId
+  confirmedAt        DateTime? // 确认时间
+  confirmNote        String?   @db.Text // 律师审核备注（律师本人填写，非客户隐私）
+  versions    ContentVersion[] // F3 结构化生成结果（含律师编辑版本）
+  reviews     Review[] // F5 风险检查结果（随版本保存）
+  assets      Asset[] // F4 封面等渲染产物
+  publication Publication? // F8 发布回填（每项目至多一条，手动登记）
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([tenantId, status])
+}
+
+// ===== T5 模型网关：用量计量 =====
+// 每次成功调用境内模型后按租户写一条用量记录（type/tokens/cost）。
+// 与 AuditLog 一样仅按 tenantId 归属，不建外键关系；查询统一先按 tenantId 过滤。
+// 配额提示与用量看板属后续 T7，本期只负责落库。
+model UsageRecord {
+  id        String   @id @default(cuid())
+  tenantId  String
+  type      String // content_generate / risk_review / intake / followup
+  tokens    Int? // 本次调用 total_tokens（厂商 usage 返回）
+  cost      Float? // 估算费用（可选，本期不计价则为 null）
+  createdAt DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+}
+
+// ===== F3 AI 文案生成：结构化结果版本 =====
+// 每次生成或律师编辑都新增一条版本（payload 为开发说明 6.1 的结构化 JSON）。
+// 本表不直接带 tenantId，租户隔离通过父项目 ContentProject.tenantId 实现：
+// 所有查询必须先确认 project 属于当前会话租户，再读写其 versions。
+model ContentVersion {
+  id        String         @id @default(cuid())
+  projectId String
+  project   ContentProject @relation(fields: [projectId], references: [id])
+  payload   Json // 结构化生成结果（titles/note/video_script/cover_title/summary/risk_notes）
+  editedBy  String? // 律师编辑版本的 userId；AI 原始生成为 null
+  createdAt DateTime       @default(now())
+  reviews   Review[] // F5 针对本版本的风险检查结果
+
+  @@index([projectId, createdAt])
+}
+
+// ===== F5 合规与风险检查：检查结果（随版本保存）=====
+// 开发说明 §5 Review 模型 + §7 两层风险检查。risks 为风险列表（规则层 + AI 复核层）。
+// 本表不直接带 tenantId，租户隔离通过父项目 ContentProject.tenantId 实现。
+// 相对文档模型的两处必要扩展（均为满足 T7 验收“结果随版本保存”/“只提示不放行”）：
+//   - versionId：把检查结果绑定到具体内容版本（文档仅有 projectId）；版本删除时置空保留记录。
+//   - meta：记录两层执行状态（AI 层 ok/skipped/failed、命中数、检查时间），未配置密钥时如实标注跳过。
+// decision/reviewerId/note/decidedAt：F6 人工确认时写入（仅当该版本已有风险检查记录时同步盖章）；
+//   风险检查本身恒置 null（只提示不放行）。确认的权威记录在 ContentProject.confirmed* 字段。
+model Review {
+  id         String          @id @default(cuid())
+  projectId  String
+  project    ContentProject  @relation(fields: [projectId], references: [id])
+  versionId  String? // 检查所针对的内容版本
+  version    ContentVersion? @relation(fields: [versionId], references: [id], onDelete: SetNull)
+  risks      Json // 风险列表 RiskItem[]（source=rule/ai，含类别/位置/建议）
+  meta       Json            @default("{}") // 两层执行状态与统计（RiskCheckMeta）
+  decision   String? // approved/rejected（F6 人工确认盖章；风险检查恒 null）
+  reviewerId String? // 确认律师 userId（F6）
+  note       String? // 审核备注（F6）
+  decidedAt  DateTime? // 人工确认时间（F6）
+  createdAt  DateTime        @default(now())
+
+  @@index([projectId, createdAt])
+  @@index([versionId])
+}
+
+// ===== F4 模板封面生成：渲染产物 =====
+// 开发说明 §5 Asset 模型 + §6.4 封面渲染。每次用模板渲染出一张封面即写一条记录。
+// 本表不直接带 tenantId，租户隔离通过父项目 ContentProject.tenantId 实现。
+// type=cover（本期封面）；image/export 为 F7 导出预留。template 记录所用模板 id。
+// url 为可访问的静态资源路径（原型存本地 public/uploads/covers，生产换 S3/OSS 只改存储层）。
+model Asset {
+  id        String         @id @default(cuid())
+  projectId String
+  project   ContentProject @relation(fields: [projectId], references: [id])
+  type      String         @default("cover") // cover/image/export
+  url       String // 渲染产物访问路径
+  template  String? // 所用封面模板 id
+  createdAt DateTime       @default(now())
+
+  @@index([projectId, type])
+}
+
+// ===== F8 获客归因（轻量）：发布回填 + 咨询来源登记 =====
+// 开发说明 §5 Publication 模型 + §9 POST /api/contents/:id/publish（回填发布链接）。
+// 第一期手动登记：律师把已发布内容的平台/链接/时间回填，并登记咨询来源；不做自动发布。
+// 每项目至多一条（projectId @unique），重复回填为幂等更新。published 只能由本动作进入（强制人工）。
+// 本表不直接带 tenantId，租户隔离通过父项目 ContentProject.tenantId 实现。
+// 相对文档模型的必要扩展：consultSource（任务卡「咨询来源登记字段」，手动自由文本，后续接 H5 自动归因）。
+model Publication {
+  id            String         @id @default(cuid())
+  projectId     String         @unique
+  project       ContentProject @relation(fields: [projectId], references: [id])
+  platform      String // 发布平台（xiaohongshu/wechat/shipinhao/other）
+  url           String?        @db.Text // 发布链接（律师回填，可空）
+  publishedAt   DateTime? // 发布时间（手动登记，可空）
+  consultSource String?        @db.Text // 咨询来源登记（手动自由文本，如「小红书私信 3 条」）
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+}
